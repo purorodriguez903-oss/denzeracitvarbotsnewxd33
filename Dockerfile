@@ -15,5 +15,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copiar el código del proyecto
 COPY . .
 
+# Puerto HTTP para Railway / Control App iOS
+EXPOSE 8080
+
 # Comando de inicio del bot
 CMD ["python", "bot.py"]
