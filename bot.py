@@ -2275,24 +2275,391 @@ class DenzerVoiceBot(discord.Client):
                 logger.warning(f"Aviso registrando live en logs: {e}")
 
     async def start_cloud_health_server(self):
-        """Servidor HTTP liviano para Railway/Render."""
+        """Servidor HTTP para Railway/Render y Control Total desde App iOS DENZEL XIT."""
         if getattr(self, "_health_server_started", False):
             return
         self._health_server_started = True
         try:
-            app = web.Application()
+            @web.middleware
+            async def cors_middleware(request, handler):
+                if request.method == "OPTIONS":
+                    resp = web.Response(status=204)
+                else:
+                    resp = await handler(request)
+                resp.headers["Access-Control-Allow-Origin"] = "*"
+                resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Panel-Secret"
+                return resp
+
+            app = web.Application(middlewares=[cors_middleware])
+
+            def check_auth(request):
+                secret = request.headers.get("X-Panel-Secret", "").strip()
+                return secret == PANEL_API_SECRET
+
+            def resolve_guild(guild_id_raw=None):
+                if guild_id_raw:
+                    try:
+                        g = self.get_guild(int(guild_id_raw))
+                        if g:
+                            return g
+                    except Exception:
+                        pass
+                if self.guild_id:
+                    g = self.get_guild(self.guild_id)
+                    if g:
+                        return g
+                return self.guilds[0] if self.guilds else None
+
+            def parse_hex_color(hex_str: str) -> discord.Color:
+                cleaned = (hex_str or "").strip().lstrip("#")
+                if len(cleaned) == 6:
+                    try:
+                        return discord.Color(int(cleaned, 16))
+                    except Exception:
+                        pass
+                return discord.Color.from_rgb(235, 41, 61)
+
+            def role_preset_perms(preset: str, current: Optional[discord.Permissions] = None) -> discord.Permissions:
+                p = (preset or "").strip().lower()
+                if p == "admin":
+                    return discord.Permissions(administrator=True)
+                if p == "mod":
+                    return discord.Permissions(
+                        kick_members=True, ban_members=True, moderate_members=True,
+                        manage_messages=True, manage_channels=True, manage_nicknames=True,
+                        mute_members=True, move_members=True, read_messages=True, send_messages=True
+                    )
+                if p == "vip":
+                    return discord.Permissions(
+                        read_messages=True, send_messages=True, embed_links=True,
+                        attach_files=True, use_external_emojis=True, add_reactions=True,
+                        connect=True, speak=True, stream=True, change_nickname=True
+                    )
+                if p == "member":
+                    return discord.Permissions(
+                        read_messages=True, send_messages=True, read_message_history=True,
+                        add_reactions=True, connect=True, speak=True
+                    )
+                return current if current is not None else discord.Permissions.none()
+
             async def handle_ping(request):
                 uptime_str = format_uptime(time.time() - self.start_time)
                 return web.Response(text=f"OK - Denzer Bot Online (Uptime: {uptime_str})")
 
+            async def handle_mobile_overview(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized X-Panel-Secret"}, status=401)
+                guild = resolve_guild(request.query.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Bot no conectado a ningún servidor"}, status=404)
+
+                roles_out = []
+                for r in sorted(guild.roles, key=lambda x: x.position, reverse=True):
+                    if r.is_default():
+                        continue
+                    roles_out.append({
+                        "id": str(r.id),
+                        "name": r.name,
+                        "color": f"#{r.color.value:06X}" if r.color.value else "#8B90A0",
+                        "position": r.position,
+                        "hoist": r.hoist,
+                        "mentionable": r.mentionable,
+                        "managed": r.managed,
+                        "is_admin": r.permissions.administrator,
+                        "member_count": len(r.members)
+                    })
+
+                channels_out = []
+                for ch in sorted(guild.channels, key=lambda c: (getattr(c, "position", 0))):
+                    ctype = "category" if isinstance(ch, discord.CategoryChannel) else ("voice" if isinstance(ch, discord.VoiceChannel) else "text")
+                    locked = False
+                    if isinstance(ch, discord.TextChannel):
+                        ow = ch.overwrites_for(guild.default_role)
+                        locked = (ow.send_messages is False)
+                    channels_out.append({
+                        "id": str(ch.id),
+                        "name": ch.name,
+                        "type": ctype,
+                        "category": ch.category.name if getattr(ch, "category", None) else "",
+                        "slowmode": getattr(ch, "slowmode_delay", 0),
+                        "topic": getattr(ch, "topic", "") or "",
+                        "locked": locked
+                    })
+
+                members_out = []
+                for m in sorted(guild.members, key=lambda x: (x.bot, x.top_role.position * -1, x.display_name.lower()))[:180]:
+                    members_out.append({
+                        "id": str(m.id),
+                        "name": m.name,
+                        "display_name": m.display_name,
+                        "avatar": str(m.display_avatar.url) if m.display_avatar else "",
+                        "bot": m.bot,
+                        "status": str(m.status),
+                        "role_ids": [str(r.id) for r in m.roles if not r.is_default()],
+                        "top_role": m.top_role.name if m.top_role else "@everyone",
+                        "timed_out": m.is_timed_out()
+                    })
+
+                online_cnt = sum(1 for m in guild.members if str(m.status) != "offline")
+                return web.json_response({
+                    "ok": True,
+                    "bot_name": self.user.name if self.user else "DenzerBot",
+                    "uptime": format_uptime(time.time() - self.start_time),
+                    "latency_ms": round(self.latency * 1000) if self.latency else 0,
+                    "guild": {
+                        "id": str(guild.id),
+                        "name": guild.name,
+                        "icon": str(guild.icon.url) if guild.icon else "",
+                        "member_count": guild.member_count or len(guild.members),
+                        "online_count": online_cnt,
+                        "boosts": guild.premium_subscription_count or 0,
+                        "boost_tier": guild.premium_tier,
+                        "role_count": len(roles_out),
+                        "channel_count": len(channels_out)
+                    },
+                    "roles": roles_out,
+                    "channels": channels_out,
+                    "members": members_out
+                })
+
+            async def handle_role_create(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
+                name = (data.get("name") or "Nuevo Rol").strip()[:90]
+                color = parse_hex_color(data.get("color", "#EB293D"))
+                hoist = bool(data.get("hoist", True))
+                mentionable = bool(data.get("mentionable", True))
+                perms = role_preset_perms(data.get("preset", "member"))
+                role = await guild.create_role(
+                    name=name, color=color, hoist=hoist, mentionable=mentionable,
+                    permissions=perms, reason="Creado desde DENZEL XIT iOS"
+                )
+                return web.json_response({"ok": True, "role_id": str(role.id), "name": role.name})
+
+            async def handle_role_edit(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                role = guild.get_role(int(data.get("role_id", 0))) if guild else None
+                if not role:
+                    return web.json_response({"ok": False, "error": "Rol no encontrado"}, status=404)
+                kwargs = {"reason": "Editado desde DENZEL XIT iOS"}
+                if data.get("name"):
+                    kwargs["name"] = str(data["name"]).strip()[:90]
+                if data.get("color"):
+                    kwargs["color"] = parse_hex_color(data["color"])
+                if "hoist" in data:
+                    kwargs["hoist"] = bool(data["hoist"])
+                if "mentionable" in data:
+                    kwargs["mentionable"] = bool(data["mentionable"])
+                if data.get("preset"):
+                    kwargs["permissions"] = role_preset_perms(data["preset"], role.permissions)
+                await role.edit(**kwargs)
+                return web.json_response({"ok": True, "name": role.name})
+
+            async def handle_role_delete(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                role = guild.get_role(int(data.get("role_id", 0))) if guild else None
+                if not role:
+                    return web.json_response({"ok": False, "error": "Rol no encontrado"}, status=404)
+                rname = role.name
+                await role.delete(reason="Eliminado desde DENZEL XIT iOS")
+                return web.json_response({"ok": True, "deleted": rname})
+
+            async def handle_member_role(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                member = guild.get_member(int(data.get("member_id", 0))) if guild else None
+                role = guild.get_role(int(data.get("role_id", 0))) if guild else None
+                if not member or not role:
+                    return web.json_response({"ok": False, "error": "Miembro o rol no encontrado"}, status=404)
+                action = (data.get("action") or "add").lower()
+                if action == "remove":
+                    await member.remove_roles(role, reason="DENZEL XIT iOS")
+                else:
+                    await member.add_roles(role, reason="DENZEL XIT iOS")
+                return web.json_response({"ok": True, "member": member.display_name, "role": role.name, "action": action})
+
+            async def handle_member_action(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                member = guild.get_member(int(data.get("member_id", 0))) if guild else None
+                if not member:
+                    return web.json_response({"ok": False, "error": "Miembro no encontrado"}, status=404)
+                act = (data.get("action") or "").lower()
+                reason = (data.get("reason") or "Moderación desde DENZEL XIT iOS").strip()
+                if act == "nick":
+                    nick = (data.get("nick") or "").strip() or None
+                    await member.edit(nick=nick, reason=reason)
+                elif act == "timeout":
+                    mins = max(0, min(40320, int(data.get("minutes", 10))))
+                    until = discord.utils.utcnow() + datetime.timedelta(minutes=mins) if mins > 0 else None
+                    await member.timeout(until, reason=reason)
+                elif act == "kick":
+                    await member.kick(reason=reason)
+                elif act == "ban":
+                    await member.ban(reason=reason, delete_message_days=0)
+                elif act == "unban":
+                    await guild.unban(member, reason=reason)
+                elif act == "voice_disconnect":
+                    await member.move_to(None, reason=reason)
+                else:
+                    return web.json_response({"ok": False, "error": "Acción desconocida"}, status=400)
+                return web.json_response({"ok": True, "action": act, "member": member.display_name})
+
+            async def handle_channel_create(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
+                name = (data.get("name") or "nuevo-canal").strip()[:95]
+                ctype = (data.get("type") or "text").lower()
+                if ctype == "voice":
+                    ch = await guild.create_voice_channel(name=name, reason="DENZEL XIT iOS")
+                elif ctype == "category":
+                    ch = await guild.create_category(name=name, reason="DENZEL XIT iOS")
+                else:
+                    slow = max(0, min(21600, int(data.get("slowmode", 0))))
+                    ch = await guild.create_text_channel(name=name, slowmode_delay=slow, reason="DENZEL XIT iOS")
+                return web.json_response({"ok": True, "channel_id": str(ch.id), "name": ch.name})
+
+            async def handle_channel_edit(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                ch = guild.get_channel(int(data.get("channel_id", 0))) if guild else None
+                if not ch:
+                    return web.json_response({"ok": False, "error": "Canal no encontrado"}, status=404)
+                kwargs = {"reason": "Editado desde DENZEL XIT iOS"}
+                if data.get("name"):
+                    kwargs["name"] = str(data["name"]).strip()[:95]
+                if isinstance(ch, discord.TextChannel):
+                    if "topic" in data:
+                        kwargs["topic"] = str(data["topic"])[:1024]
+                    if "slowmode" in data:
+                        kwargs["slowmode_delay"] = max(0, min(21600, int(data["slowmode"])))
+                    if "locked" in data:
+                        ow = ch.overwrites_for(guild.default_role)
+                        ow.send_messages = False if bool(data["locked"]) else None
+                        await ch.set_permissions(guild.default_role, overwrite=ow, reason="DENZEL XIT iOS")
+                await ch.edit(**kwargs)
+                return web.json_response({"ok": True, "name": ch.name})
+
+            async def handle_channel_delete(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                ch = guild.get_channel(int(data.get("channel_id", 0))) if guild else None
+                if not ch:
+                    return web.json_response({"ok": False, "error": "Canal no encontrado"}, status=404)
+                cname = ch.name
+                await ch.delete(reason="Eliminado desde DENZEL XIT iOS")
+                return web.json_response({"ok": True, "deleted": cname})
+
+            async def handle_message_send(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                ch = guild.get_channel(int(data.get("channel_id", 0))) if guild else None
+                if not ch or not isinstance(ch, discord.TextChannel):
+                    return web.json_response({"ok": False, "error": "Canal de texto no encontrado"}, status=404)
+                title = (data.get("title") or "").strip()
+                content = (data.get("content") or "").strip()
+                mention_all = bool(data.get("mention_everyone", False))
+                ping = "@everyone " if mention_all else ""
+                if title:
+                    embed = discord.Embed(
+                        title=title,
+                        description=content or "Anuncio oficial",
+                        color=parse_hex_color(data.get("color", "#EB293D")),
+                        timestamp=discord.utils.utcnow()
+                    )
+                    embed.set_footer(text="DENZEL XIT iOS • Control Remoto")
+                    await ch.send(content=ping if ping else None, embed=embed)
+                else:
+                    await ch.send(content=f"{ping}{content}"[:1950])
+                return web.json_response({"ok": True, "channel": ch.name})
+
+            async def handle_message_purge(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                ch = guild.get_channel(int(data.get("channel_id", 0))) if guild else None
+                if not ch or not isinstance(ch, discord.TextChannel):
+                    return web.json_response({"ok": False, "error": "Canal de texto no encontrado"}, status=404)
+                limit = max(1, min(100, int(data.get("limit", 15))))
+                deleted = await ch.purge(limit=limit, reason="Limpieza desde DENZEL XIT iOS")
+                return web.json_response({"ok": True, "deleted_count": len(deleted)})
+
+            async def handle_server_edit(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
+                act = (data.get("action") or "edit").lower()
+                if act == "rename" and data.get("name"):
+                    await guild.edit(name=str(data["name"]).strip()[:100], reason="DENZEL XIT iOS")
+                elif act == "lockdown":
+                    lock = bool(data.get("locked", True))
+                    for ch in guild.text_channels:
+                        try:
+                            ow = ch.overwrites_for(guild.default_role)
+                            ow.send_messages = False if lock else None
+                            await ch.set_permissions(guild.default_role, overwrite=ow, reason="Lockdown DENZEL XIT iOS")
+                        except Exception:
+                            pass
+                elif act == "bot_status":
+                    st_str = (data.get("status") or "online").lower()
+                    st = discord.Status.dnd if st_str == "dnd" else (discord.Status.idle if st_str == "idle" else discord.Status.online)
+                    txt = (data.get("activity_text") or "DENZEL XIT • iOS Admin").strip()
+                    await self.change_presence(status=st, activity=discord.Game(name=txt))
+                elif act == "refresh_panels":
+                    await self.ensure_ticket_panel()
+                    await self.ensure_announcement()
+                    await self.ensure_free_keys_panel()
+                return web.json_response({"ok": True, "action": act})
+
             app.router.add_get("/", handle_ping)
             app.router.add_get("/health", handle_ping)
+            app.router.add_get("/api/mobile/overview", handle_mobile_overview)
+            app.router.add_post("/api/mobile/roles/create", handle_role_create)
+            app.router.add_post("/api/mobile/roles/edit", handle_role_edit)
+            app.router.add_post("/api/mobile/roles/delete", handle_role_delete)
+            app.router.add_post("/api/mobile/members/role", handle_member_role)
+            app.router.add_post("/api/mobile/members/action", handle_member_action)
+            app.router.add_post("/api/mobile/channels/create", handle_channel_create)
+            app.router.add_post("/api/mobile/channels/edit", handle_channel_edit)
+            app.router.add_post("/api/mobile/channels/delete", handle_channel_delete)
+            app.router.add_post("/api/mobile/messages/send", handle_message_send)
+            app.router.add_post("/api/mobile/messages/purge", handle_message_purge)
+            app.router.add_post("/api/mobile/server/edit", handle_server_edit)
 
             runner = web.AppRunner(app)
             await runner.setup()
             site = web.TCPSite(runner, "0.0.0.0", PORT)
             await site.start()
-            logger.info(f"🌐 Servidor de salud activo en puerto {PORT}.")
+            logger.info(f"🌐 Servidor HTTP & API iOS DENZEL XIT activo en puerto {PORT}.")
         except Exception as e:
             logger.debug(f"Aviso servidor de salud HTTP: {e}")
 
