@@ -58,6 +58,8 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 GIVEAWAYS_FILE = os.path.join(DATA_DIR, "giveaways.json")
 INVITES_FILE = os.path.join(DATA_DIR, "invites.json")
+LIVE_STREAMERS_FILE = os.path.join(DATA_DIR, "live_streamers.json")
+PANEL_API_SECRET = os.getenv("PANEL_API_SECRET", "denzel_panel_v7_key").strip()
 
 # Configuración de Seguridad
 BOT_AUTH_PASSWORD = "rafaxd"
@@ -1370,6 +1372,250 @@ class BotVerificationView(discord.ui.View):
 
 
 # ==========================================
+# 📡 MONITOR DE DIRECTOS 24/7 (TIKTOK / KICK / TWITCH / YOUTUBE)
+# ==========================================
+
+class LiveTrackerManager:
+    """Gestiona creadores seguidos en data/live_streamers.json para avisos automáticos."""
+
+    def __init__(self, filepath: str = LIVE_STREAMERS_FILE):
+        self.filepath = filepath
+        self.streamers = self._load()
+
+    def _load(self) -> list:
+        try:
+            if os.path.exists(self.filepath):
+                with open(self.filepath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        return data
+        except Exception as e:
+            logger.warning(f"Aviso cargando live_streamers.json: {e}")
+        return []
+
+    def save(self):
+        try:
+            with open(self.filepath, "w", encoding="utf-8") as f:
+                json.dump(self.streamers, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning(f"Aviso guardando live_streamers.json: {e}")
+
+    @staticmethod
+    def normalize_input(platform_hint: str, raw_input: str) -> tuple:
+        raw = (raw_input or "").strip()
+        p = (platform_hint or "tiktok").strip().lower()
+        lower = raw.lower()
+        if "tiktok.com" in lower:
+            p = "tiktok"
+            m = re.search(r"tiktok\.com/@([A-Za-z0-9_.]+)", raw, re.IGNORECASE)
+            handle = m.group(1) if m else raw.rstrip("/").split("/")[-1].lstrip("@")
+        elif "kick.com" in lower:
+            p = "kick"
+            m = re.search(r"kick\.com/([A-Za-z0-9_-]+)", raw, re.IGNORECASE)
+            handle = m.group(1) if m else raw.rstrip("/").split("/")[-1].lstrip("@")
+        elif "twitch.tv" in lower:
+            p = "twitch"
+            m = re.search(r"twitch\.tv/([A-Za-z0-9_]+)", raw, re.IGNORECASE)
+            handle = m.group(1) if m else raw.rstrip("/").split("/")[-1].lstrip("@")
+        elif "youtube.com" in lower or "youtu.be" in lower:
+            p = "youtube"
+            m = re.search(r"youtube\.com/@([A-Za-z0-9_.-]+)", raw, re.IGNORECASE)
+            handle = m.group(1) if m else raw.rstrip("/").split("/")[-1].lstrip("@")
+        else:
+            handle = raw.lstrip("@").split("?")[0].strip("/")
+
+        handle = handle.strip()
+        if p == "tiktok":
+            url = f"https://www.tiktok.com/@{handle}/live"
+        elif p == "kick":
+            url = f"https://kick.com/{handle}"
+        elif p == "twitch":
+            url = f"https://www.twitch.tv/{handle}"
+        elif p == "youtube":
+            url = f"https://www.youtube.com/@{handle}/live"
+        else:
+            p = "tiktok"
+            url = f"https://www.tiktok.com/@{handle}/live"
+        return p, handle, url
+
+    def add_or_update(self, platform_hint: str, raw_input: str, display_name: str = "", mention: str = "@everyone", custom_message: str = "", channel_id: str = "") -> dict:
+        p, handle, url = self.normalize_input(platform_hint, raw_input)
+        uid = f"{p}:{handle.lower()}"
+        existing = next((x for x in self.streamers if x.get("id") == uid), None)
+        ch_id = str(channel_id or LIVES_CHANNEL_ID)
+        if existing:
+            if display_name:
+                existing["display_name"] = display_name.strip()
+            existing["mention"] = mention or existing.get("mention", "@everyone")
+            if custom_message is not None and custom_message != "":
+                existing["custom_message"] = custom_message.strip()
+            existing["channel_id"] = ch_id
+            existing["enabled"] = True
+            existing["url"] = url
+            self.save()
+            return existing
+
+        item = {
+            "id": uid,
+            "platform": p,
+            "username": handle,
+            "display_name": (display_name or handle).strip(),
+            "url": url,
+            "mention": mention or "@everyone",
+            "custom_message": (custom_message or "¡Ya prendió directo! Entren todos a apoyar 🔥").strip(),
+            "channel_id": ch_id,
+            "enabled": True,
+            "is_live": False,
+            "last_stream_id": "",
+            "last_notified_at": 0,
+            "last_checked_at": 0,
+            "last_error": "",
+            "viewer_count": 0,
+            "title": "",
+            "avatar": ""
+        }
+        self.streamers.append(item)
+        self.save()
+        return item
+
+    def remove(self, streamer_id: str) -> bool:
+        before = len(self.streamers)
+        self.streamers = [x for x in self.streamers if x.get("id") != streamer_id]
+        if len(self.streamers) != before:
+            self.save()
+            return True
+        return False
+
+    def toggle(self, streamer_id: str, enabled: Optional[bool] = None) -> Optional[dict]:
+        for x in self.streamers:
+            if x.get("id") == streamer_id:
+                x["enabled"] = (not x.get("enabled", True)) if enabled is None else bool(enabled)
+                self.save()
+                return x
+        return None
+
+
+async def check_creator_live_status(session, entry: dict) -> dict:
+    """Consulta en vivo si una cuenta (TikTok, Kick, Twitch o YouTube) está transmitiendo ahora."""
+    platform = (entry.get("platform") or "tiktok").lower()
+    username = (entry.get("username") or "").lstrip("@").strip()
+    result = {
+        "is_live": False,
+        "stream_id": "",
+        "title": "",
+        "viewer_count": 0,
+        "thumbnail": "",
+        "avatar": entry.get("avatar", ""),
+        "live_url": entry.get("url", ""),
+        "display_name": entry.get("display_name") or username,
+        "error": ""
+    }
+    if not username:
+        result["error"] = "Usuario vacío"
+        return result
+
+    try:
+        if platform == "tiktok":
+            api_url = f"https://www.tiktok.com/api-live/user/room/?aid=1988&uniqueId={username}&sourceType=54"
+            async with session.get(api_url, timeout=10) as resp:
+                if resp.status == 200:
+                    payload = await resp.json(content_type=None)
+                    data = payload.get("data") or {}
+                    user = data.get("user") or {}
+                    room = data.get("liveRoom") or {}
+                    if user.get("nickname"):
+                        result["display_name"] = user["nickname"]
+                    if user.get("avatarLarger") or user.get("avatarMedium"):
+                        result["avatar"] = user.get("avatarLarger") or user.get("avatarMedium")
+                    room_id = str(user.get("roomId") or "")
+                    status = int(room.get("status") or 0)
+                    stats = room.get("liveRoomStats") or {}
+                    result["viewer_count"] = int(stats.get("userCount") or 0)
+                    result["title"] = str(room.get("title") or "")
+                    result["thumbnail"] = str(room.get("coverUrl") or "")
+                    if status == 2 and room_id:
+                        result["is_live"] = True
+                        result["stream_id"] = room_id
+                    return result
+
+            # Fallback HTML si la API JSON respondió distinto
+            async with session.get(f"https://www.tiktok.com/@{username}/live", timeout=10) as resp:
+                html = await resp.text()
+                m = re.search(r'"liveRoom"\s*:\s*\{.*?"status"\s*:\s*(\d+)', html)
+                rid = re.search(r'"roomId"\s*:\s*"(\d+)"', html)
+                if m and int(m.group(1)) == 2 and rid:
+                    result["is_live"] = True
+                    result["stream_id"] = rid.group(1)
+
+        elif platform == "kick":
+            async with session.get(f"https://kick.com/api/v2/channels/{username}", timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    user = data.get("user") or {}
+                    if user.get("username"):
+                        result["display_name"] = user["username"]
+                    if user.get("profile_pic"):
+                        result["avatar"] = user["profile_pic"]
+                    ls = data.get("livestream")
+                    if isinstance(ls, dict) and (ls.get("is_live", True)):
+                        result["is_live"] = True
+                        result["stream_id"] = str(ls.get("id") or "")
+                        result["title"] = str(ls.get("session_title") or "")
+                        result["viewer_count"] = int(ls.get("viewer_count") or 0)
+                        thumb = ls.get("thumbnail")
+                        if isinstance(thumb, dict):
+                            result["thumbnail"] = str(thumb.get("url") or "")
+                else:
+                    result["error"] = f"HTTP {resp.status}"
+
+        elif platform == "twitch":
+            gql = [{
+                "operationName": "UseLive",
+                "variables": {"channelLogin": username.lower()},
+                "extensions": {
+                    "persistedQuery": {
+                        "version": 1,
+                        "sha256Hash": "639d5f11bfb8bf3053b424d9ef650d04c4ebb7d94711d644afb08fe9a0fad5d9"
+                    }
+                }
+            }]
+            async with session.post(
+                "https://gql.twitch.tv/gql",
+                json=gql,
+                headers={"Client-ID": "kimne78kx3ncx6brgo4mv6wki5h1ko"},
+                timeout=10
+            ) as resp:
+                if resp.status == 200:
+                    arr = await resp.json(content_type=None)
+                    u = (arr[0].get("data") or {}).get("user") if isinstance(arr, list) and arr else None
+                    if u and u.get("stream"):
+                        st = u["stream"]
+                        result["is_live"] = True
+                        result["stream_id"] = str(st.get("id") or "")
+                        result["title"] = f"En directo en Twitch ({username})"
+                        result["thumbnail"] = f"https://static-cdn.jtvnw.net/previews-ttv/live_user_{username.lower()}-640x360.jpg"
+
+        elif platform == "youtube":
+            async with session.get(f"https://www.youtube.com/@{username}/live", timeout=10) as resp:
+                html = await resp.text()
+                is_live = ('"isLiveNow":true' in html) or ('"isLive":true' in html)
+                if is_live:
+                    vid_m = re.search(r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([^"&]+)', html)
+                    title_m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+                    vid = vid_m.group(1) if vid_m else username
+                    result["is_live"] = True
+                    result["stream_id"] = vid
+                    if title_m:
+                        result["title"] = title_m.group(1)
+                    result["live_url"] = f"https://www.youtube.com/watch?v={vid}" if vid_m else entry.get("url", "")
+                    result["thumbnail"] = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid_m else ""
+    except Exception as e:
+        result["error"] = str(e)[:120]
+
+    return result
+
+
+# ==========================================
 # 🤖 CLASE PRINCIPAL DEL BOT (DENZER VOICE + TICKETS + ANUNCIOS + SEGURIDAD 24/7)
 # ==========================================
 
@@ -1396,9 +1642,10 @@ class DenzerVoiceBot(discord.Client):
         self.customer_role_id = CUSTOMER_ROLE_ID
         self.reseller_role_id = RESELLER_ROLE_ID
 
-        # Gestores de Crecimiento y Sorteos
+        # Gestores de Crecimiento, Sorteos y Directos
         self.invite_manager = InviteManager()
         self.giveaway_manager = GiveawayManager()
+        self.live_tracker = LiveTrackerManager()
         self.invites_cache = {}
 
         self.connection_lock = asyncio.Lock()
@@ -2274,8 +2521,97 @@ class DenzerVoiceBot(discord.Client):
             except Exception as e:
                 logger.warning(f"Aviso registrando live en logs: {e}")
 
+        # 8. COMANDO /panel_url (Muestra enlace público de Railway para conectar la app iOS DENZEL XIT)
+        @self.tree.command(name="panel_url", description="Muestra el enlace HTTP del bot para conectar la app DENZEL XIT iOS")
+        async def panel_url_cmd(interaction: discord.Interaction):
+            if not is_user_staff_or_owner(interaction.user, interaction.guild):
+                await interaction.response.send_message("⛔ Solo Staff/Owner.", ephemeral=True)
+                return
+            domain = os.getenv("RAILWAY_PUBLIC_DOMAIN") or os.getenv("RAILWAY_STATIC_URL") or ""
+            url_txt = f"https://{domain.lstrip('https://').lstrip('http://')}" if domain else f"http://127.0.0.1:{PORT} (Activa 'Generate Domain' en Railway -> Networking -> Puerto {PORT})"
+            await interaction.response.send_message(
+                f"📱 **Conexión DENZEL XIT iOS 100% Real**\n"
+                f"🌐 **URL:** `{url_txt}`\n"
+                f"🔐 **Secret:** `{PANEL_API_SECRET}`",
+                ephemeral=True
+            )
+
+    async def publish_live_alert(self, guild: discord.Guild, creator: dict, check_info: Optional[dict] = None, force: bool = False) -> bool:
+        """Publica una alerta de directo en el canal oficial de Lives (1552827664136540211)."""
+        if not guild:
+            return False
+        ch_id = int(creator.get("channel_id") or self.lives_channel_id or LIVES_CHANNEL_ID)
+        target_ch = (
+            guild.get_channel(ch_id)
+            or guild.get_channel(self.lives_channel_id)
+            or discord.utils.get(guild.text_channels, name="𝐋𝐈𝐕𝐄𝐒")
+        )
+        if not target_ch or not isinstance(target_ch, discord.TextChannel):
+            return False
+
+        platform_map = {
+            "tiktok": ("TikTok Live", discord.Color.from_rgb(254, 44, 85), "📱"),
+            "kick": ("Kick Live", discord.Color.from_rgb(83, 252, 24), "🟢"),
+            "twitch": ("Twitch Live", discord.Color.from_rgb(145, 70, 255), "🟣"),
+            "youtube": ("YouTube Live", discord.Color.from_rgb(255, 0, 0), "🔴"),
+        }
+        p_key = (creator.get("platform") or "tiktok").lower()
+        p_label, chosen_color, p_emoji = platform_map.get(p_key, ("Directo En Vivo", discord.Color.red(), "🔴"))
+
+        info = check_info or {}
+        d_name = info.get("display_name") or creator.get("display_name") or creator.get("username") or "Creador"
+        title_txt = info.get("title") or creator.get("title") or creator.get("custom_message") or "¡Transmisión en vivo ahora mismo!"
+        live_url = info.get("live_url") or creator.get("url") or "https://www.tiktok.com"
+        avatar_url = info.get("avatar") or creator.get("avatar") or ""
+        thumb_url = info.get("thumbnail") or ""
+        viewers = int(info.get("viewer_count") or creator.get("viewer_count") or 0)
+        mention = (creator.get("mention") or "@everyone").strip()
+
+        embed = discord.Embed(
+            title=f"{p_emoji} ¡{d_name} PRENDIÓ DIRECTO! 🔴",
+            description=(
+                f"🔥 **{d_name}** (`@{creator.get('username', '')}`) acaba de iniciar transmisión en **{p_label}**.\n\n"
+                f"🎬 **Título:** **{title_txt[:200]}**\n"
+                + (f"👀 **Espectadores:** `{viewers}`\n" if viewers > 0 else "")
+                + f"💬 {creator.get('custom_message') or '¡Entren ya a apoyar y compartir el live!'}\n\n"
+                f"🔗 {live_url}"
+            ),
+            color=chosen_color,
+            timestamp=discord.utils.utcnow()
+        )
+        if avatar_url:
+            embed.set_thumbnail(url=avatar_url)
+        elif guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+
+        if thumb_url:
+            embed.set_image(url=thumb_url)
+        embed.set_footer(
+            text=f"DENZEL XIT • Monitor Automático de Lives • {p_label}",
+            icon_url=guild.icon.url if guild.icon else None
+        )
+
+        view = discord.ui.View()
+        view.add_item(
+            discord.ui.Button(
+                label=f"🔴 ENTRAR AL LIVE ({p_label.upper()})",
+                url=live_url.strip(),
+                style=discord.ButtonStyle.link,
+                emoji="🔥"
+            )
+        )
+
+        ping_txt = "" if mention.lower() == "none" else f"{mention} 🔴 **¡{d_name} ESTÁ EN VIVO EN {p_label.upper()}!**"
+        if not thumb_url and os.path.exists(BANNER_IMAGE_PATH):
+            file = discord.File(BANNER_IMAGE_PATH, filename="denzel_banner.jpg")
+            embed.set_image(url="attachment://denzel_banner.jpg")
+            await target_ch.send(content=ping_txt or None, file=file, embed=embed, view=view)
+        else:
+            await target_ch.send(content=ping_txt or None, embed=embed, view=view)
+        return True
+
     async def start_cloud_health_server(self):
-        """Servidor HTTP para Railway/Render y Control Total desde App iOS DENZEL XIT."""
+        """Servidor HTTP para Railway/Render y Control 100% Real desde App iOS DENZEL XIT."""
         if getattr(self, "_health_server_started", False):
             return
         self._health_server_started = True
@@ -2285,7 +2621,13 @@ class DenzerVoiceBot(discord.Client):
                 if request.method == "OPTIONS":
                     resp = web.Response(status=204)
                 else:
-                    resp = await handler(request)
+                    try:
+                        resp = await handler(request)
+                    except web.HTTPException as http_ex:
+                        raise http_ex
+                    except Exception as ex:
+                        logger.error(f"[API Mobile Error] {ex}", exc_info=True)
+                        resp = web.json_response({"ok": False, "error": str(ex)}, status=500)
                 resp.headers["Access-Control-Allow-Origin"] = "*"
                 resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
                 resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Panel-Secret"
@@ -2320,25 +2662,43 @@ class DenzerVoiceBot(discord.Client):
                         pass
                 return discord.Color.from_rgb(235, 41, 61)
 
-            def role_preset_perms(preset: str, current: Optional[discord.Permissions] = None) -> discord.Permissions:
-                p = (preset or "").strip().lower()
+            def role_perms_from_payload(data: dict, current: Optional[discord.Permissions] = None) -> discord.Permissions:
+                perms_dict = data.get("permissions")
+                if isinstance(perms_dict, dict):
+                    base = discord.Permissions(current.value if current is not None else 0)
+                    flag_names = (
+                        "administrator", "manage_guild", "manage_roles", "manage_channels",
+                        "kick_members", "ban_members", "moderate_members", "manage_messages",
+                        "mention_everyone", "mute_members", "deafen_members", "move_members",
+                        "view_audit_log", "view_channel", "send_messages", "embed_links",
+                        "attach_files", "read_message_history", "connect", "speak", "stream",
+                        "change_nickname", "manage_nicknames"
+                    )
+                    for fname in flag_names:
+                        if fname in perms_dict:
+                            setattr(base, fname, bool(perms_dict[fname]))
+                    return base
+
+                p = (data.get("preset") or "").strip().lower()
                 if p == "admin":
                     return discord.Permissions(administrator=True)
                 if p == "mod":
                     return discord.Permissions(
                         kick_members=True, ban_members=True, moderate_members=True,
                         manage_messages=True, manage_channels=True, manage_nicknames=True,
-                        mute_members=True, move_members=True, read_messages=True, send_messages=True
+                        mute_members=True, deafen_members=True, move_members=True,
+                        view_channel=True, send_messages=True, read_message_history=True
                     )
                 if p == "vip":
                     return discord.Permissions(
-                        read_messages=True, send_messages=True, embed_links=True,
+                        view_channel=True, send_messages=True, embed_links=True,
                         attach_files=True, use_external_emojis=True, add_reactions=True,
-                        connect=True, speak=True, stream=True, change_nickname=True
+                        connect=True, speak=True, stream=True, change_nickname=True,
+                        read_message_history=True
                     )
                 if p == "member":
                     return discord.Permissions(
-                        read_messages=True, send_messages=True, read_message_history=True,
+                        view_channel=True, send_messages=True, read_message_history=True,
                         add_reactions=True, connect=True, speak=True
                     )
                 return current if current is not None else discord.Permissions.none()
@@ -2358,6 +2718,7 @@ class DenzerVoiceBot(discord.Client):
                 for r in sorted(guild.roles, key=lambda x: x.position, reverse=True):
                     if r.is_default():
                         continue
+                    perms = r.permissions
                     roles_out.append({
                         "id": str(r.id),
                         "name": r.name,
@@ -2366,61 +2727,149 @@ class DenzerVoiceBot(discord.Client):
                         "hoist": r.hoist,
                         "mentionable": r.mentionable,
                         "managed": r.managed,
-                        "is_admin": r.permissions.administrator,
-                        "member_count": len(r.members)
+                        "is_admin": perms.administrator,
+                        "member_count": len(r.members),
+                        "permissions": {
+                            "administrator": perms.administrator,
+                            "manage_guild": perms.manage_guild,
+                            "manage_roles": perms.manage_roles,
+                            "manage_channels": perms.manage_channels,
+                            "kick_members": perms.kick_members,
+                            "ban_members": perms.ban_members,
+                            "moderate_members": perms.moderate_members,
+                            "manage_messages": perms.manage_messages,
+                            "mention_everyone": perms.mention_everyone,
+                            "mute_members": perms.mute_members,
+                            "deafen_members": perms.deafen_members,
+                            "move_members": perms.move_members,
+                            "send_messages": perms.send_messages,
+                            "view_channel": perms.view_channel
+                        }
+                    })
+
+                categories_out = []
+                for cat in sorted(guild.categories, key=lambda c: c.position):
+                    categories_out.append({
+                        "id": str(cat.id),
+                        "name": cat.name,
+                        "position": cat.position
                     })
 
                 channels_out = []
-                for ch in sorted(guild.channels, key=lambda c: (getattr(c, "position", 0))):
-                    ctype = "category" if isinstance(ch, discord.CategoryChannel) else ("voice" if isinstance(ch, discord.VoiceChannel) else "text")
+                for ch in sorted(guild.channels, key=lambda c: (getattr(c, "category", None).position if getattr(c, "category", None) else -1, 0 if isinstance(c, discord.CategoryChannel) else (1 if isinstance(c, (discord.TextChannel, discord.ForumChannel, discord.StageChannel)) else 2), getattr(c, "position", 0))):
+                    if isinstance(ch, discord.CategoryChannel):
+                        ctype = "category"
+                    elif isinstance(ch, discord.VoiceChannel):
+                        ctype = "voice"
+                    elif isinstance(ch, discord.StageChannel):
+                        ctype = "stage"
+                    elif isinstance(ch, discord.ForumChannel):
+                        ctype = "forum"
+                    elif isinstance(ch, discord.TextChannel) and ch.is_news():
+                        ctype = "news"
+                    else:
+                        ctype = "text"
+
                     locked = False
+                    hidden = False
+                    ow = ch.overwrites_for(guild.default_role)
+                    if ow.view_channel is False:
+                        hidden = True
                     if isinstance(ch, discord.TextChannel):
-                        ow = ch.overwrites_for(guild.default_role)
                         locked = (ow.send_messages is False)
+                    elif isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+                        locked = (ow.connect is False)
+
+                    voice_members = []
+                    if hasattr(ch, "members") and isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+                        for vm in ch.members:
+                            voice_members.append({
+                                "id": str(vm.id),
+                                "display_name": vm.display_name,
+                                "avatar": str(vm.display_avatar.url) if vm.display_avatar else "",
+                                "muted": bool(vm.voice and (vm.voice.mute or vm.voice.self_mute)),
+                                "deaf": bool(vm.voice and (vm.voice.deaf or vm.voice.self_deaf))
+                            })
+
                     channels_out.append({
                         "id": str(ch.id),
                         "name": ch.name,
                         "type": ctype,
+                        "category_id": str(ch.category.id) if getattr(ch, "category", None) else "",
                         "category": ch.category.name if getattr(ch, "category", None) else "",
+                        "position": getattr(ch, "position", 0),
                         "slowmode": getattr(ch, "slowmode_delay", 0),
                         "topic": getattr(ch, "topic", "") or "",
-                        "locked": locked
+                        "nsfw": bool(getattr(ch, "nsfw", False)),
+                        "locked": locked,
+                        "hidden": hidden,
+                        "bitrate": int(getattr(ch, "bitrate", 0) or 0),
+                        "user_limit": int(getattr(ch, "user_limit", 0) or 0),
+                        "voice_members": voice_members
                     })
 
                 members_out = []
-                for m in sorted(guild.members, key=lambda x: (x.bot, x.top_role.position * -1, x.display_name.lower()))[:180]:
+                for m in sorted(guild.members, key=lambda x: (x.bot, x.top_role.position * -1, x.display_name.lower()))[:1000]:
+                    top_col = f"#{m.top_role.color.value:06X}" if (m.top_role and m.top_role.color.value) else "#8B90A0"
+                    vc_id = str(m.voice.channel.id) if (m.voice and m.voice.channel) else ""
+                    vc_name = m.voice.channel.name if (m.voice and m.voice.channel) else ""
                     members_out.append({
                         "id": str(m.id),
                         "name": m.name,
+                        "nick": m.nick or "",
                         "display_name": m.display_name,
                         "avatar": str(m.display_avatar.url) if m.display_avatar else "",
                         "bot": m.bot,
                         "status": str(m.status),
                         "role_ids": [str(r.id) for r in m.roles if not r.is_default()],
                         "top_role": m.top_role.name if m.top_role else "@everyone",
-                        "timed_out": m.is_timed_out()
+                        "top_role_color": top_col,
+                        "timed_out": m.is_timed_out(),
+                        "voice_channel_id": vc_id,
+                        "voice_channel_name": vc_name,
+                        "voice_mute": bool(m.voice and m.voice.mute),
+                        "voice_deaf": bool(m.voice and m.voice.deaf)
                     })
 
                 online_cnt = sum(1 for m in guild.members if str(m.status) != "offline")
+                public_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN") or os.getenv("RAILWAY_STATIC_URL") or ""
+                lives_ch = guild.get_channel(self.lives_channel_id)
+                link_ch = guild.get_channel(self.server_link_channel_id)
+
                 return web.json_response({
                     "ok": True,
                     "bot_name": self.user.name if self.user else "DenzerBot",
+                    "bot_id": str(self.user.id) if self.user else "",
                     "uptime": format_uptime(time.time() - self.start_time),
                     "latency_ms": round(self.latency * 1000) if self.latency else 0,
+                    "public_url": f"https://{public_domain.lstrip('https://').lstrip('http://')}" if public_domain else "",
+                    "lives_channel_id": str(self.lives_channel_id),
+                    "lives_channel_name": lives_ch.name if lives_ch else "lives",
+                    "link_channel_id": str(self.server_link_channel_id),
+                    "link_channel_name": link_ch.name if link_ch else "link-servidor",
+                    "permanent_invite_url": self.permanent_invite_url,
                     "guild": {
                         "id": str(guild.id),
                         "name": guild.name,
                         "icon": str(guild.icon.url) if guild.icon else "",
+                        "banner": str(guild.banner.url) if guild.banner else "",
+                        "description": guild.description or "",
+                        "verification_level": str(guild.verification_level),
                         "member_count": guild.member_count or len(guild.members),
                         "online_count": online_cnt,
                         "boosts": guild.premium_subscription_count or 0,
                         "boost_tier": guild.premium_tier,
                         "role_count": len(roles_out),
-                        "channel_count": len(channels_out)
+                        "channel_count": len(channels_out),
+                        "category_count": len(categories_out),
+                        "voice_connected": bool(guild.voice_client and guild.voice_client.is_connected()),
+                        "voice_channel_name": guild.voice_client.channel.name if (guild.voice_client and guild.voice_client.channel) else ""
                     },
+                    "categories": categories_out,
                     "roles": roles_out,
                     "channels": channels_out,
-                    "members": members_out
+                    "members": members_out,
+                    "live_streamers": self.live_tracker.streamers
                 })
 
             async def handle_role_create(request):
@@ -2434,7 +2883,7 @@ class DenzerVoiceBot(discord.Client):
                 color = parse_hex_color(data.get("color", "#EB293D"))
                 hoist = bool(data.get("hoist", True))
                 mentionable = bool(data.get("mentionable", True))
-                perms = role_preset_perms(data.get("preset", "member"))
+                perms = role_perms_from_payload(data)
                 role = await guild.create_role(
                     name=name, color=color, hoist=hoist, mentionable=mentionable,
                     permissions=perms, reason="Creado desde DENZEL XIT iOS"
@@ -2458,10 +2907,25 @@ class DenzerVoiceBot(discord.Client):
                     kwargs["hoist"] = bool(data["hoist"])
                 if "mentionable" in data:
                     kwargs["mentionable"] = bool(data["mentionable"])
-                if data.get("preset"):
-                    kwargs["permissions"] = role_preset_perms(data["preset"], role.permissions)
+                if data.get("preset") or isinstance(data.get("permissions"), dict):
+                    kwargs["permissions"] = role_perms_from_payload(data, role.permissions)
                 await role.edit(**kwargs)
                 return web.json_response({"ok": True, "name": role.name})
+
+            async def handle_role_move(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                role = guild.get_role(int(data.get("role_id", 0))) if guild else None
+                if not role:
+                    return web.json_response({"ok": False, "error": "Rol no encontrado"}, status=404)
+                direction = (data.get("direction") or "up").lower()
+                max_pos = max(1, guild.me.top_role.position - 1) if guild.me else role.position + 1
+                new_pos = role.position + 1 if direction == "up" else role.position - 1
+                new_pos = max(1, min(max_pos, new_pos))
+                await role.edit(position=new_pos, reason="Reordenado desde DENZEL XIT iOS")
+                return web.json_response({"ok": True, "name": role.name, "position": role.position})
 
             async def handle_role_delete(request):
                 if not check_auth(request):
@@ -2496,11 +2960,21 @@ class DenzerVoiceBot(discord.Client):
                     return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
                 data = await request.json()
                 guild = resolve_guild(data.get("guild_id"))
-                member = guild.get_member(int(data.get("member_id", 0))) if guild else None
-                if not member:
-                    return web.json_response({"ok": False, "error": "Miembro no encontrado"}, status=404)
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
                 act = (data.get("action") or "").lower()
                 reason = (data.get("reason") or "Moderación desde DENZEL XIT iOS").strip()
+                member_id = int(data.get("member_id", 0) or 0)
+
+                if act == "unban":
+                    user_obj = discord.Object(id=member_id)
+                    await guild.unban(user_obj, reason=reason)
+                    return web.json_response({"ok": True, "action": "unban", "member_id": str(member_id)})
+
+                member = guild.get_member(member_id)
+                if not member:
+                    return web.json_response({"ok": False, "error": "Miembro no encontrado"}, status=404)
+
                 if act == "nick":
                     nick = (data.get("nick") or "").strip() or None
                     await member.edit(nick=nick, reason=reason)
@@ -2511,14 +2985,43 @@ class DenzerVoiceBot(discord.Client):
                 elif act == "kick":
                     await member.kick(reason=reason)
                 elif act == "ban":
-                    await member.ban(reason=reason, delete_message_days=0)
-                elif act == "unban":
-                    await guild.unban(member, reason=reason)
+                    del_days = max(0, min(7, int(data.get("delete_days", 0))))
+                    await member.ban(reason=reason, delete_message_seconds=del_days * 86400)
                 elif act == "voice_disconnect":
                     await member.move_to(None, reason=reason)
+                elif act == "voice_move":
+                    target_vc = guild.get_channel(int(data.get("target_channel_id", 0) or 0))
+                    if not target_vc or not isinstance(target_vc, (discord.VoiceChannel, discord.StageChannel)):
+                        return web.json_response({"ok": False, "error": "Canal de voz destino no válido"}, status=400)
+                    await member.move_to(target_vc, reason=reason)
+                elif act == "voice_mute":
+                    await member.edit(mute=bool(data.get("muted", True)), reason=reason)
+                elif act == "voice_deaf":
+                    await member.edit(deafen=bool(data.get("deafened", True)), reason=reason)
+                elif act == "dm":
+                    msg = (data.get("message") or "").strip()
+                    if not msg:
+                        return web.json_response({"ok": False, "error": "Mensaje DM vacío"}, status=400)
+                    await member.send(msg[:1950])
                 else:
                     return web.json_response({"ok": False, "error": "Acción desconocida"}, status=400)
                 return web.json_response({"ok": True, "action": act, "member": member.display_name})
+
+            async def handle_bans_list(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                guild = resolve_guild(request.query.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
+                bans_out = []
+                async for entry in guild.bans(limit=100):
+                    bans_out.append({
+                        "id": str(entry.user.id),
+                        "name": entry.user.name,
+                        "avatar": str(entry.user.display_avatar.url) if entry.user.display_avatar else "",
+                        "reason": entry.reason or "Sin motivo registrado"
+                    })
+                return web.json_response({"ok": True, "bans": bans_out})
 
             async def handle_channel_create(request):
                 if not check_auth(request):
@@ -2529,13 +3032,25 @@ class DenzerVoiceBot(discord.Client):
                     return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
                 name = (data.get("name") or "nuevo-canal").strip()[:95]
                 ctype = (data.get("type") or "text").lower()
+                cat = None
+                if data.get("category_id"):
+                    cat = guild.get_channel(int(data["category_id"]))
+                    if not isinstance(cat, discord.CategoryChannel):
+                        cat = None
+                overwrites = {}
+                if bool(data.get("private_hidden", False)):
+                    overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
                 if ctype == "voice":
-                    ch = await guild.create_voice_channel(name=name, reason="DENZEL XIT iOS")
+                    ch = await guild.create_voice_channel(name=name, category=cat, overwrites=overwrites or None, reason="DENZEL XIT iOS")
                 elif ctype == "category":
-                    ch = await guild.create_category(name=name, reason="DENZEL XIT iOS")
+                    ch = await guild.create_category(name=name, overwrites=overwrites or None, reason="DENZEL XIT iOS")
                 else:
                     slow = max(0, min(21600, int(data.get("slowmode", 0))))
-                    ch = await guild.create_text_channel(name=name, slowmode_delay=slow, reason="DENZEL XIT iOS")
+                    topic = (data.get("topic") or "").strip()[:1024] or None
+                    ch = await guild.create_text_channel(
+                        name=name, category=cat, slowmode_delay=slow, topic=topic,
+                        overwrites=overwrites or None, reason="DENZEL XIT iOS"
+                    )
                 return web.json_response({"ok": True, "channel_id": str(ch.id), "name": ch.name})
 
             async def handle_channel_edit(request):
@@ -2549,15 +3064,29 @@ class DenzerVoiceBot(discord.Client):
                 kwargs = {"reason": "Editado desde DENZEL XIT iOS"}
                 if data.get("name"):
                     kwargs["name"] = str(data["name"]).strip()[:95]
+                if "category_id" in data and not isinstance(ch, discord.CategoryChannel):
+                    cid = str(data.get("category_id") or "").strip()
+                    kwargs["category"] = guild.get_channel(int(cid)) if cid else None
                 if isinstance(ch, discord.TextChannel):
                     if "topic" in data:
                         kwargs["topic"] = str(data["topic"])[:1024]
                     if "slowmode" in data:
                         kwargs["slowmode_delay"] = max(0, min(21600, int(data["slowmode"])))
+                    if "nsfw" in data:
+                        kwargs["nsfw"] = bool(data["nsfw"])
+                elif isinstance(ch, discord.VoiceChannel):
+                    if "user_limit" in data:
+                        kwargs["user_limit"] = max(0, min(99, int(data["user_limit"])))
+                if "locked" in data or "hidden" in data:
+                    ow = ch.overwrites_for(guild.default_role)
+                    if "hidden" in data:
+                        ow.view_channel = False if bool(data["hidden"]) else None
                     if "locked" in data:
-                        ow = ch.overwrites_for(guild.default_role)
-                        ow.send_messages = False if bool(data["locked"]) else None
-                        await ch.set_permissions(guild.default_role, overwrite=ow, reason="DENZEL XIT iOS")
+                        if isinstance(ch, discord.TextChannel):
+                            ow.send_messages = False if bool(data["locked"]) else None
+                        elif isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+                            ow.connect = False if bool(data["locked"]) else None
+                    await ch.set_permissions(guild.default_role, overwrite=ow, reason="DENZEL XIT iOS")
                 await ch.edit(**kwargs)
                 return web.json_response({"ok": True, "name": ch.name})
 
@@ -2573,13 +3102,40 @@ class DenzerVoiceBot(discord.Client):
                 await ch.delete(reason="Eliminado desde DENZEL XIT iOS")
                 return web.json_response({"ok": True, "deleted": cname})
 
+            async def handle_messages_history(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                guild = resolve_guild(request.query.get("guild_id"))
+                ch = guild.get_channel(int(request.query.get("channel_id", 0) or 0)) if guild else None
+                if not ch or not hasattr(ch, "history"):
+                    return web.json_response({"ok": False, "error": "Canal de texto no encontrado"}, status=404)
+                limit = max(1, min(60, int(request.query.get("limit", 30))))
+                msgs = []
+                async for msg in ch.history(limit=limit):
+                    emb_title = msg.embeds[0].title if (msg.embeds and msg.embeds[0].title) else ""
+                    emb_desc = msg.embeds[0].description if (msg.embeds and msg.embeds[0].description) else ""
+                    att_urls = [a.url for a in msg.attachments]
+                    msgs.append({
+                        "id": str(msg.id),
+                        "author": msg.author.display_name,
+                        "author_id": str(msg.author.id),
+                        "avatar": str(msg.author.display_avatar.url) if msg.author.display_avatar else "",
+                        "bot": msg.author.bot,
+                        "content": msg.content or (f"[Embed: {emb_title}] {emb_desc}".strip() if (emb_title or emb_desc) else ("[Archivo adjunto]" if att_urls else "")),
+                        "attachments": att_urls,
+                        "pinned": msg.pinned,
+                        "timestamp": msg.created_at.strftime("%H:%M · %d/%m")
+                    })
+                msgs.reverse()
+                return web.json_response({"ok": True, "channel_id": str(ch.id), "channel_name": ch.name, "messages": msgs})
+
             async def handle_message_send(request):
                 if not check_auth(request):
                     return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
                 data = await request.json()
                 guild = resolve_guild(data.get("guild_id"))
                 ch = guild.get_channel(int(data.get("channel_id", 0))) if guild else None
-                if not ch or not isinstance(ch, discord.TextChannel):
+                if not ch or not hasattr(ch, "send"):
                     return web.json_response({"ok": False, "error": "Canal de texto no encontrado"}, status=404)
                 title = (data.get("title") or "").strip()
                 content = (data.get("content") or "").strip()
@@ -2593,10 +3149,37 @@ class DenzerVoiceBot(discord.Client):
                         timestamp=discord.utils.utcnow()
                     )
                     embed.set_footer(text="DENZEL XIT iOS • Control Remoto")
-                    await ch.send(content=ping if ping else None, embed=embed)
+                    sent = await ch.send(content=ping if ping else None, embed=embed)
                 else:
-                    await ch.send(content=f"{ping}{content}"[:1950])
-                return web.json_response({"ok": True, "channel": ch.name})
+                    sent = await ch.send(content=f"{ping}{content}"[:1950])
+                return web.json_response({"ok": True, "channel": ch.name, "message_id": str(sent.id)})
+
+            async def handle_message_delete(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                ch = guild.get_channel(int(data.get("channel_id", 0) or 0)) if guild else None
+                if not ch or not hasattr(ch, "fetch_message"):
+                    return web.json_response({"ok": False, "error": "Canal no válido"}, status=404)
+                msg = await ch.fetch_message(int(data.get("message_id", 0) or 0))
+                await msg.delete()
+                return web.json_response({"ok": True})
+
+            async def handle_message_pin(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                ch = guild.get_channel(int(data.get("channel_id", 0) or 0)) if guild else None
+                if not ch or not hasattr(ch, "fetch_message"):
+                    return web.json_response({"ok": False, "error": "Canal no válido"}, status=404)
+                msg = await ch.fetch_message(int(data.get("message_id", 0) or 0))
+                if bool(data.get("pin", not msg.pinned)):
+                    await msg.pin(reason="DENZEL XIT iOS")
+                else:
+                    await msg.unpin(reason="DENZEL XIT iOS")
+                return web.json_response({"ok": True, "pinned": msg.pinned})
 
             async def handle_message_purge(request):
                 if not check_auth(request):
@@ -2620,6 +3203,15 @@ class DenzerVoiceBot(discord.Client):
                 act = (data.get("action") or "edit").lower()
                 if act == "rename" and data.get("name"):
                     await guild.edit(name=str(data["name"]).strip()[:100], reason="DENZEL XIT iOS")
+                elif act == "verification":
+                    lvl_map = {
+                        "none": discord.VerificationLevel.none,
+                        "low": discord.VerificationLevel.low,
+                        "medium": discord.VerificationLevel.medium,
+                        "high": discord.VerificationLevel.high
+                    }
+                    lvl = lvl_map.get((data.get("level") or "low").lower(), discord.VerificationLevel.low)
+                    await guild.edit(verification_level=lvl, reason="DENZEL XIT iOS")
                 elif act == "lockdown":
                     lock = bool(data.get("locked", True))
                     for ch in guild.text_channels:
@@ -2638,13 +3230,191 @@ class DenzerVoiceBot(discord.Client):
                     await self.ensure_ticket_panel()
                     await self.ensure_announcement()
                     await self.ensure_free_keys_panel()
+                elif act == "voice_reconnect":
+                    await self.ensure_voice_connection()
                 return web.json_response({"ok": True, "action": act})
+
+            async def handle_lives_list(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                guild = resolve_guild(request.query.get("guild_id"))
+                ch = guild.get_channel(self.lives_channel_id) if guild else None
+                return web.json_response({
+                    "ok": True,
+                    "channel_id": str(self.lives_channel_id),
+                    "channel_name": ch.name if ch else "lives",
+                    "streamers": self.live_tracker.streamers
+                })
+
+            async def handle_lives_add(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                raw_user = (data.get("username") or data.get("url") or "").strip()
+                if not raw_user:
+                    return web.json_response({"ok": False, "error": "Ingresa usuario o link (TikTok, Kick, Twitch, YouTube)"}, status=400)
+                item = self.live_tracker.add_or_update(
+                    platform_hint=data.get("platform", "tiktok"),
+                    raw_input=raw_user,
+                    display_name=data.get("display_name", ""),
+                    mention=data.get("mention", "@everyone"),
+                    custom_message=data.get("custom_message", ""),
+                    channel_id=str(data.get("channel_id") or self.lives_channel_id or LIVES_CHANNEL_ID)
+                )
+                guild = resolve_guild(data.get("guild_id"))
+                # Revisar inmediatamente si ya está en vivo
+                try:
+                    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"}
+                    async with aiohttp.ClientSession(headers=headers) as session:
+                        info = await check_creator_live_status(session, item)
+                        item["last_checked_at"] = int(time.time())
+                        item["is_live"] = bool(info.get("is_live"))
+                        item["viewer_count"] = int(info.get("viewer_count") or 0)
+                        item["title"] = info.get("title") or item.get("title", "")
+                        item["avatar"] = info.get("avatar") or item.get("avatar", "")
+                        item["last_error"] = info.get("error", "")
+                        if item["display_name"].lower() == item["username"].lower() and info.get("display_name"):
+                            item["display_name"] = info["display_name"]
+                        if info.get("is_live") and guild and bool(data.get("notify_if_live", True)):
+                            sid = info.get("stream_id") or f"live_{int(time.time())}"
+                            item["last_stream_id"] = sid
+                            item["last_notified_at"] = int(time.time())
+                            await self.publish_live_alert(guild, item, info)
+                        self.live_tracker.save()
+                except Exception as ex:
+                    logger.warning(f"Aviso check inicial live: {ex}")
+                return web.json_response({"ok": True, "streamer": item})
+
+            async def handle_lives_remove(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                removed = self.live_tracker.remove(str(data.get("id", "")))
+                return web.json_response({"ok": removed, "id": data.get("id", "")})
+
+            async def handle_lives_toggle(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                item = self.live_tracker.toggle(str(data.get("id", "")), data.get("enabled"))
+                if not item:
+                    return web.json_response({"ok": False, "error": "Creador no encontrado"}, status=404)
+                return web.json_response({"ok": True, "streamer": item})
+
+            async def handle_lives_check(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json() if request.can_read_body else {}
+                guild = resolve_guild(data.get("guild_id"))
+                target_id = str(data.get("id") or "")
+                force_notify = bool(data.get("force_notify", False))
+                notified = 0
+                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"}
+                async with aiohttp.ClientSession(headers=headers) as session:
+                    for item in self.live_tracker.streamers:
+                        if target_id and item.get("id") != target_id:
+                            continue
+                        info = await check_creator_live_status(session, item)
+                        item["last_checked_at"] = int(time.time())
+                        item["is_live"] = bool(info.get("is_live"))
+                        item["viewer_count"] = int(info.get("viewer_count") or 0)
+                        item["title"] = info.get("title") or item.get("title", "")
+                        item["avatar"] = info.get("avatar") or item.get("avatar", "")
+                        item["last_error"] = info.get("error", "")
+                        if force_notify or info.get("is_live"):
+                            if guild:
+                                sid = info.get("stream_id") or f"manual_{int(time.time())}"
+                                if force_notify or sid != item.get("last_stream_id"):
+                                    item["last_stream_id"] = sid
+                                    item["last_notified_at"] = int(time.time())
+                                    await self.publish_live_alert(guild, item, info, force=force_notify)
+                                    notified += 1
+                    self.live_tracker.save()
+                return web.json_response({"ok": True, "notified": notified, "streamers": self.live_tracker.streamers})
+
+            async def handle_lives_send_manual(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
+                p, handle, url = LiveTrackerManager.normalize_input(data.get("platform", "tiktok"), data.get("url") or data.get("username") or "")
+                creator = {
+                    "platform": p,
+                    "username": handle,
+                    "display_name": (data.get("display_name") or handle or "Streamer").strip(),
+                    "url": (data.get("url") or url).strip(),
+                    "mention": data.get("mention", "@everyone"),
+                    "custom_message": (data.get("title") or data.get("custom_message") or "¡Transmisión en vivo ahora!").strip(),
+                    "channel_id": str(data.get("channel_id") or self.lives_channel_id or LIVES_CHANNEL_ID)
+                }
+                ok = await self.publish_live_alert(guild, creator, {"title": creator["custom_message"], "live_url": creator["url"], "display_name": creator["display_name"]}, force=True)
+                return web.json_response({"ok": ok, "url": creator["url"], "channel_id": creator["channel_id"]})
+
+            async def handle_invite_publish(request):
+                if not check_auth(request):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                data = await request.json()
+                guild = resolve_guild(data.get("guild_id"))
+                if not guild:
+                    return web.json_response({"ok": False, "error": "Guild not found"}, status=404)
+
+                target_ch_id = int(data.get("channel_id") or self.server_link_channel_id or SERVER_LINK_CHANNEL_ID)
+                target_ch = guild.get_channel(target_ch_id)
+                custom_url = (data.get("custom_url") or "").strip()
+                regenerate = bool(data.get("regenerate", False))
+                invite_url = custom_url or self.permanent_invite_url
+
+                if not custom_url:
+                    try:
+                        invs = await guild.invites()
+                        perma = next((i for i in invs if i.max_age == 0 and i.max_uses == 0), None)
+                        if perma and not regenerate:
+                            invite_url = perma.url
+                        else:
+                            inv_src = guild.system_channel or target_ch or (guild.text_channels[0] if guild.text_channels else None)
+                            if inv_src:
+                                new_inv = await inv_src.create_invite(max_age=0, max_uses=0, unique=regenerate, reason="Link permanente desde DENZEL XIT iOS")
+                                invite_url = new_inv.url
+                    except Exception as ex:
+                        logger.warning(f"Aviso generando invite permanente: {ex}")
+
+                if invite_url:
+                    self.permanent_invite_url = invite_url
+
+                if bool(data.get("send_to_channel", True)) and target_ch and isinstance(target_ch, discord.TextChannel):
+                    note = (data.get("note") or "¡Comparte el link permanente oficial del servidor con tus amigos!").strip()
+                    mention = "@everyone " if bool(data.get("mention_everyone", False)) else ""
+                    embed = discord.Embed(
+                        title=f"🔗 LINK PERMANENTE • {guild.name}",
+                        description=f"{note}\n\n🌐 **Invitación Oficial (Nunca expira):**\n{invite_url}",
+                        color=discord.Color.from_rgb(235, 41, 61),
+                        timestamp=discord.utils.utcnow()
+                    )
+                    if guild.icon:
+                        embed.set_thumbnail(url=guild.icon.url)
+                    embed.set_footer(text="DENZEL XIT • Link Permanente del Servidor")
+                    view = discord.ui.View()
+                    view.add_item(discord.ui.Button(label="🔗 UNIRSE AL SERVIDOR", url=invite_url, style=discord.ButtonStyle.link, emoji="🔥"))
+                    await target_ch.send(content=f"{mention}{invite_url}", embed=embed, view=view)
+
+                return web.json_response({
+                    "ok": True,
+                    "invite_url": invite_url,
+                    "channel_id": str(target_ch_id),
+                    "channel_name": target_ch.name if target_ch else "link-servidor"
+                })
 
             app.router.add_get("/", handle_ping)
             app.router.add_get("/health", handle_ping)
             app.router.add_get("/api/mobile/overview", handle_mobile_overview)
+            app.router.add_get("/api/mobile/bans", handle_bans_list)
+            app.router.add_get("/api/mobile/messages/history", handle_messages_history)
+            app.router.add_get("/api/mobile/lives", handle_lives_list)
             app.router.add_post("/api/mobile/roles/create", handle_role_create)
             app.router.add_post("/api/mobile/roles/edit", handle_role_edit)
+            app.router.add_post("/api/mobile/roles/move", handle_role_move)
             app.router.add_post("/api/mobile/roles/delete", handle_role_delete)
             app.router.add_post("/api/mobile/members/role", handle_member_role)
             app.router.add_post("/api/mobile/members/action", handle_member_action)
@@ -2652,8 +3422,16 @@ class DenzerVoiceBot(discord.Client):
             app.router.add_post("/api/mobile/channels/edit", handle_channel_edit)
             app.router.add_post("/api/mobile/channels/delete", handle_channel_delete)
             app.router.add_post("/api/mobile/messages/send", handle_message_send)
+            app.router.add_post("/api/mobile/messages/delete", handle_message_delete)
+            app.router.add_post("/api/mobile/messages/pin", handle_message_pin)
             app.router.add_post("/api/mobile/messages/purge", handle_message_purge)
             app.router.add_post("/api/mobile/server/edit", handle_server_edit)
+            app.router.add_post("/api/mobile/lives/add", handle_lives_add)
+            app.router.add_post("/api/mobile/lives/remove", handle_lives_remove)
+            app.router.add_post("/api/mobile/lives/toggle", handle_lives_toggle)
+            app.router.add_post("/api/mobile/lives/check", handle_lives_check)
+            app.router.add_post("/api/mobile/lives/send_manual", handle_lives_send_manual)
+            app.router.add_post("/api/mobile/invite/publish", handle_invite_publish)
 
             runner = web.AppRunner(app)
             await runner.setup()
@@ -2726,6 +3504,8 @@ class DenzerVoiceBot(discord.Client):
             self.status_rotator.start()
         if not self.giveaway_checker.is_running():
             self.giveaway_checker.start()
+        if not self.live_stream_checker.is_running():
+            self.live_stream_checker.start()
 
     async def ensure_voice_connection(self):
         """Asegura la conexión al canal de voz de forma segura."""
@@ -3724,11 +4504,63 @@ class DenzerVoiceBot(discord.Client):
         except Exception as e:
             logger.warning(f"Aviso registrando sorteo en logs: {e}")
 
+    @tasks.loop(seconds=45)
+    async def live_stream_checker(self):
+        """Revisa periódicamente creadores de TikTok, Kick, Twitch y YouTube y avisa en 1552827664136540211 cuando prenden live."""
+        if not self.live_tracker.streamers:
+            return
+        guild = self.get_guild(self.guild_id) or (self.guilds[0] if self.guilds else None)
+        if not guild:
+            return
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        }
+        changed = False
+        now_ts = int(time.time())
+        try:
+            async with aiohttp.ClientSession(headers=headers) as session:
+                for entry in self.live_tracker.streamers:
+                    if not entry.get("enabled", True):
+                        continue
+                    info = await check_creator_live_status(session, entry)
+                    was_live = bool(entry.get("is_live", False))
+                    now_live = bool(info.get("is_live", False))
+                    entry["last_checked_at"] = now_ts
+                    entry["is_live"] = now_live
+                    entry["viewer_count"] = int(info.get("viewer_count") or 0)
+                    if info.get("title"):
+                        entry["title"] = info["title"]
+                    if info.get("avatar"):
+                        entry["avatar"] = info["avatar"]
+                    if info.get("display_name") and entry.get("display_name", "").lower() == entry.get("username", "").lower():
+                        entry["display_name"] = info["display_name"]
+                    entry["last_error"] = info.get("error", "")
+                    changed = True
+
+                    if now_live:
+                        sid = info.get("stream_id") or f"live_{now_ts // 3600}"
+                        prev_sid = entry.get("last_stream_id", "")
+                        last_ping = int(entry.get("last_notified_at") or 0)
+                        if (not was_live or sid != prev_sid) and (now_ts - last_ping >= 1200):
+                            try:
+                                sent = await self.publish_live_alert(guild, entry, info)
+                                if sent:
+                                    entry["last_stream_id"] = sid
+                                    entry["last_notified_at"] = now_ts
+                                    logger.info(f"📡 Alerta Live automática enviada: {entry.get('platform')} @{entry.get('username')}")
+                            except Exception as send_ex:
+                                logger.warning(f"Aviso enviando alerta live automática: {send_ex}")
+            if changed:
+                self.live_tracker.save()
+        except Exception as e:
+            logger.debug(f"[LiveWatcher] Error revisando directos: {e}")
+
     @voice_watchdog.before_loop
     @voice_keepalive.before_loop
     @audio_worker.before_loop
     @status_rotator.before_loop
     @giveaway_checker.before_loop
+    @live_stream_checker.before_loop
     async def before_tasks(self):
         await self.wait_until_ready()
 
